@@ -1,0 +1,185 @@
+import os
+
+from dotenv import load_dotenv
+
+load_dotenv()
+
+import requests
+from langchain_openai import ChatOpenAI
+from langchain_core.tools import tool
+from langchain_core.prompts import ChatPromptTemplate, MessagesPlaceholder
+from langchain_classic.agents import AgentExecutor, create_tool_calling_agent
+
+
+# ── Configuration GitHub ──────────────────────────────────────────────────────
+
+GITHUB_TOKEN = os.environ["GITHUB_TOKEN"]
+GITHUB_REPO = os.environ["GITHUB_REPO"]
+PR_NUMBER = int(os.environ["GITHUB_PR_NUMBER"])
+
+HEADERS = {
+    "Authorization": f"Bearer {GITHUB_TOKEN}",
+    "Accept": "application/vnd.github+json",
+    "X-GitHub-Api-Version": "2022-11-28",
+}
+
+BASE_URL = f"https://api.github.com/repos/{GITHUB_REPO}"
+
+
+# ── Tools GitHub réels ────────────────────────────────────────────────────────
+
+@tool
+def get_pr_files(pr_number: int) -> str:
+    """Récupère la liste des fichiers modifiés dans une Pull Request GitHub."""
+
+    url = f"{BASE_URL}/pulls/{pr_number}/files"
+    resp = requests.get(url, headers=HEADERS)
+
+    if resp.status_code != 200:
+        return f"Erreur GitHub {resp.status_code} : {resp.text}"
+
+    files = resp.json()
+    result = []
+
+    for file in files:
+        result.append(
+            f"Fichier : {file['filename']}\n"
+            f"Statut  : {file['status']}\n"
+            f"Lignes+ : {file['additions']} | "
+            f"Lignes- : {file['deletions']}\n"
+            f"Patch   :\n{file.get('patch', '(pas de patch)')}\n"
+        )
+
+    return "\n---\n".join(result)
+
+
+@tool
+def post_review_comment(pr_number: int, body: str) -> str:
+    """Poste un commentaire général de revue sur une Pull Request GitHub."""
+
+    url = f"{BASE_URL}/pulls/{pr_number}/reviews"
+
+    payload = {
+        "body": body,
+        "event": "COMMENT",
+    }
+
+    resp = requests.post(
+        url,
+        headers=HEADERS,
+        json=payload,
+    )
+
+    if resp.status_code in (200, 201):
+        review_id = resp.json().get("id")
+        return (
+            "Commentaire posté avec succès "
+            f"(review_id={review_id})."
+        )
+
+    return f"Erreur GitHub {resp.status_code} : {resp.text}"
+
+
+# ── Modèle via OpenRouter ─────────────────────────────────────────────────────
+
+llm = ChatOpenAI(
+    model="anthropic/claude-sonnet-4-5",
+    base_url="https://openrouter.ai/api/v1",
+    api_key=os.environ["OPENROUTER_API_KEY"],
+    default_headers={
+        "HTTP-Referer": "https://example.com",
+        "X-Title": "TP Acte 1",
+    },
+)
+
+
+# ── Prompt obligatoire pour AgentExecutor ─────────────────────────────────────
+
+prompt = ChatPromptTemplate.from_messages(
+    [
+        (
+            "system",
+            "Tu es un revieweur de code Python senior. "
+            "Commence TOUJOURS par récupérer les fichiers de la PR "
+            "avec get_pr_files. "
+            "Analyse ensuite le code : syntaxe, qualité, bonnes pratiques PEP8. "
+            "Termine en postant un commentaire structuré sur GitHub "
+            "avec post_review_comment. "
+            "Format du commentaire : "
+            "## Revue\n"
+            "### Problèmes\n"
+            "### Suggestions\n"
+            "### Verdict",
+        ),
+        MessagesPlaceholder(
+            "chat_history",
+            optional=True,
+        ),
+        (
+            "human",
+            "{input}",
+        ),
+        MessagesPlaceholder("agent_scratchpad"),
+    ]
+)
+
+
+# ── Construction de l'agent legacy ────────────────────────────────────────────
+
+tools = [
+    get_pr_files,
+    post_review_comment,
+]
+
+agent = create_tool_calling_agent(
+    llm,
+    tools=tools,
+    prompt=prompt,
+)
+
+executor = AgentExecutor(
+    agent=agent,
+    tools=tools,
+    max_iterations=6,
+    return_intermediate_steps=True,
+    verbose=True,
+)
+
+
+# ── Invocation ────────────────────────────────────────────────────────────────
+
+resultat = executor.invoke(
+    {
+        "input": (
+            f"Fais une revue complète de la PR #{PR_NUMBER} "
+            "et poste ton avis sur GitHub."
+        )
+    }
+)
+
+
+# ── Affichage du résultat ─────────────────────────────────────────────────────
+
+print("\n" + "=" * 60)
+print("RÉPONSE FINALE :")
+print(resultat["output"])
+
+print("\n" + "=" * 60)
+print(
+    "ÉTAPES INTERMÉDIAIRES : "
+    f"{len(resultat['intermediate_steps'])}"
+)
+
+for index, (action, observation) in enumerate(
+    resultat["intermediate_steps"],
+    start=1,
+):
+    print(f"\n  Étape {index} — Tool : {action.tool}")
+    print(
+        "  Arguments : "
+        f"{str(action.tool_input)[:80]}"
+    )
+    print(
+        "  Résultat  : "
+        f"{str(observation)[:120]}..."
+    )
