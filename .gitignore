@@ -1,6 +1,21 @@
+# Environnement Python
 .venv/
-.env
 __pycache__/
 *.py[cod]
 .pytest_cache/
+
+# Variables secrètes
+.env
+
+# Configuration VS Code
 .vscode/
+
+# Environnement générique du TP
+.agents/
+.opencode/
+_bmad/
+_bmad-output/
+config.json
+
+# Document source du TP
+TP_Agent_Code_Reviewer_GitHubvf__735__0.md
